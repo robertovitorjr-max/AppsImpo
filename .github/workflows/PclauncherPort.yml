@@ -11,22 +11,25 @@ permissions:
 jobs:
   rootfs:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
     outputs:
       sha256: ${{ steps.sum.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v5
-      - name: Unzip project
-        run: unzip -oq pc32-step2.zip
-      - name: Add certificates
+      - name: Reuse the last engine
+        id: reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          sed -i '/usr\/share\/keyrings"$/i chroot "$R" sh -c "apt-get update && apt-get install -y --no-install-recommends ca-certificates"' scripts/build-rootfs.sh
-      - name: Install host tools
+          if gh release download -R "$GITHUB_REPOSITORY" -p rootfs-armhf.tar.xz -D out; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build engine if there is none
+        if: steps.reuse.outputs.found != 'true'
         run: |
+          unzip -oq pc32-v3.zip
           sudo apt-get update
           sudo apt-get install -y qemu-user-static binfmt-support debootstrap debian-archive-keyring xz-utils gnupg
-      - name: Build armhf rootfs
-        run: sudo bash scripts/build-rootfs.sh "$PWD/out"
+          sudo bash scripts/build-rootfs.sh "$PWD/out"
       - id: sum
         run: echo "sha256=$(sha256sum out/rootfs-armhf.tar.xz | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v6
@@ -38,45 +41,18 @@ jobs:
   apk:
     needs: rootfs
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
     env:
       RELEASE_TAG: build-${{ github.run_number }}
       ROOTFS_SHA256: ${{ needs.rootfs.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v5
-      - name: Unzip project
-        run: unzip -oq pc32-step2.zip
-      - name: Fix fetch script
-        run: |
-          python3 - <<'PY'
-          import pathlib
-          p = pathlib.Path("scripts/fetch-native.py")
-          s = p.read_text()
-          def swap(old, new):
-              global s
-              assert old in s, "patch target not found: " + old
-              s = s.replace(old, new)
-          swap('virgl = usr / "opt/virglrenderer-android/bin/virgl_test_server"',
-               '''print("PACKAGE FILES:", *sorted(str(p.relative_to(usr)) for p in usr.rglob("*")
-                        if re.search("virgl|angle|epoxy", str(p), re.I) and not p.is_dir()), sep="\\n  ")
-                  found = sorted(p for p in usr.rglob("virgl_test_server*")
-                                 if p.is_file() and p.read_bytes()[:4] == b"\\x7fELF")
-                  if not found:
-                      raise SystemExit("no virgl_test_server binary in the packages")
-                  virgl = found[0]''')
-          swap("walk(src)\n", 'walk(src, (src.parent, usr / "libexec/virglrenderer"))\n')
-          swap('raise SystemExit("ANGLE GL libraries not found: package layout changed")',
-               'print("WARNING: ANGLE GL libraries not found")')
-          p.write_text(s)
-          PY
-      - name: Fetch proot and VirGL
-        run: python3 scripts/fetch-native.py
+      - run: unzip -oq pc32-v3.zip
+      - run: python3 scripts/fetch-native.py
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
-      - name: Android SDK 34
-        run: |
+      - run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0"
       - uses: gradle/actions/setup-gradle@v5
@@ -86,15 +62,10 @@ jobs:
         with:
           path: ~/.android/debug.keystore
           key: debug-keystore-v1
-      - name: Assemble
-        run: |
+      - run: |
           gradle wrapper --gradle-version 8.7
           ./gradlew assembleDebug --stacktrace
           cp app/build/outputs/apk/debug/app-debug.apk app-armeabi-v7a-debug.apk
-      - uses: actions/upload-artifact@v6
-        with:
-          name: app-armeabi-v7a-debug
-          path: app-armeabi-v7a-debug.apk
       - uses: actions/download-artifact@v7
         with:
           name: rootfs-armhf
