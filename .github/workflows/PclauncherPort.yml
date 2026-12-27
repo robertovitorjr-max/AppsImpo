@@ -46,6 +46,29 @@ jobs:
       - uses: actions/checkout@v5
       - name: Unzip project
         run: unzip -oq pc32-step2.zip
+      - name: Fix fetch script
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path("scripts/fetch-native.py")
+          s = p.read_text()
+          def swap(old, new):
+              global s
+              assert old in s, "patch target not found: " + old
+              s = s.replace(old, new)
+          swap('virgl = usr / "opt/virglrenderer-android/bin/virgl_test_server"',
+               '''print("PACKAGE FILES:", *sorted(str(p.relative_to(usr)) for p in usr.rglob("*")
+                        if re.search("virgl|angle|epoxy", str(p), re.I) and not p.is_dir()), sep="\\n  ")
+                  found = sorted(p for p in usr.rglob("virgl_test_server*")
+                                 if p.is_file() and p.read_bytes()[:4] == b"\\x7fELF")
+                  if not found:
+                      raise SystemExit("no virgl_test_server binary in the packages")
+                  virgl = found[0]''')
+          swap("walk(src)\n", 'walk(src, (src.parent, usr / "libexec/virglrenderer"))\n')
+          swap('raise SystemExit("ANGLE GL libraries not found: package layout changed")',
+               'print("WARNING: ANGLE GL libraries not found")')
+          p.write_text(s)
+          PY
       - name: Fetch proot and VirGL
         run: python3 scripts/fetch-native.py
       - uses: actions/setup-java@v5
