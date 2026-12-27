@@ -1,0 +1,212 @@
+name: Build APK from project.zip
+# Zen_AI workflow v3
+
+# Put this file in your build repo at .github/workflows/build-from-zip.yml
+# Zen_AI uploads a zip to the repo; every push builds an APK from it.
+# The zip can have any name and sit in any folder. With no zip, the repo files are built.
+# Supports: Flutter projects (pubspec.yaml), Android Gradle projects, and
+# plain static web apps (index.html, wrapped with Capacitor).
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Find project and detect type
+        run: |
+          set -e
+          echo "Files in repo:"
+          git -c core.quotepath=off ls-files | head -50
+
+          echo "Zen_AI workflow v3"
+          # Pick the zip that was uploaded most recently.
+          ZIP=$(git -c core.quotepath=off ls-files | grep -i '\.zip$' | while IFS= read -r f; do
+            printf '%s\t%s\n' "$(git log -1 --format=%ct -- "$f")" "$f"
+          done | sort -rn | head -1 | cut -f2- || true)
+
+          rm -rf work && mkdir work
+          if [ -n "$ZIP" ]; then
+            echo "Using zip: $ZIP"
+            unzip -q -o "$ZIP" -d work
+          else
+            echo "No zip in the repo. Using the files in the repo."
+            tar --exclude=./.git --exclude=./.github --exclude=./work -cf - . | tar -xf - -C work
+          fi
+
+          # Find the project folder (shallowest match), even inside a sub-folder of the zip.
+          ROOT=""
+          KIND=""
+          for entry in "pubspec.yaml:flutter" "settings.gradle:gradle" "settings.gradle.kts:gradle" "build.gradle:gradle" "build.gradle.kts:gradle" "index.html:web"; do
+            marker="${entry%%:*}"
+            kind="${entry##*:}"
+            f=$(find work -maxdepth 5 -name "$marker" -not -path '*/node_modules/*' | awk '{print gsub("/","/") " " $0}' | sort -n | head -1 | cut -d' ' -f2- || true)
+            if [ -n "$f" ]; then
+              ROOT=$(dirname "$f")
+              KIND=$kind
+              break
+            fi
+          done
+
+          if [ -z "$KIND" ]; then
+            echo "Could not detect the project type. Need pubspec.yaml, Gradle files or index.html. Contents:"
+            find work -maxdepth 3 | head -80
+            exit 1
+          fi
+          echo "Detected: $KIND in $ROOT"
+          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
+          echo "KIND=$KIND" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # Android only installs an update signed with the same key as before.
+      - name: Use the same signing key every build
+        run: |
+          KEY=.zen/debug.keystore
+          if [ ! -f "$KEY" ]; then
+            mkdir -p .zen
+            keytool -genkeypair -keystore "$KEY" -storetype pkcs12 -storepass android -keypass android \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+            git config user.name "zen-ai-build"
+            git config user.email "zen-ai-build@users.noreply.github.com"
+            git add -f "$KEY"
+            git commit -m "Add signing key for app updates [skip ci]"
+            git push || echo "Could not save the key. The next build will make a new one."
+          fi
+          mkdir -p "$HOME/.android" "$HOME/.config/.android"
+          cp "$KEY" "$HOME/.android/debug.keystore"
+          cp "$KEY" "$HOME/.config/.android/debug.keystore"
+          echo "ANDROID_USER_HOME=$HOME/.android" >> "$GITHUB_ENV"
+
+      - name: Skip Android lint (it crashes on some plugins and is not needed for the APK)
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/no-lint.gradle <<'EOF'
+          allprojects {
+              tasks.configureEach { t ->
+                  if (t.name.startsWith('lintVital')) {
+                      t.enabled = false
+                  }
+              }
+          }
+          EOF
+
+      # ---------- Flutter ----------
+      - uses: subosito/flutter-action@v2
+        if: env.KIND == 'flutter'
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build Flutter APK
+        if: env.KIND == 'flutter'
+        working-directory: ${{ env.ROOT }}
+        run: |
+          set -e
+          if [ ! -d android ]; then
+            flutter create --platforms=android --org com.zenai .
+          fi
+          sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/; s/minSdkVersion flutter.minSdkVersion/minSdkVersion 24/' android/app/build.gradle* || true
+          MANIFEST=android/app/src/main/AndroidManifest.xml
+          if ! grep -q 'android.permission.INTERNET' "$MANIFEST"; then
+            sed -i '0,/<manifest[^>]*>/s//&\n    <uses-permission android:name="android.permission.INTERNET"\/>/' "$MANIFEST"
+          fi
+          # project-specific Android setup (services, permissions, icons)
+          if [ -f ci/android_setup.sh ]; then
+            bash ci/android_setup.sh
+          else
+            echo "This project has no ci/android_setup.sh"
+          fi
+          flutter pub get
+          flutter build apk --release
+
+      # ---------- Android Gradle ----------
+      - uses: gradle/actions/setup-gradle@v4
+        if: env.KIND == 'gradle'
+        with:
+          gradle-version: "8.9"
+
+      - name: Build Gradle APK
+        if: env.KIND == 'gradle'
+        working-directory: ${{ env.ROOT }}
+        run: |
+          set -e
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            ./gradlew assembleDebug --no-daemon
+          else
+            gradle assembleDebug --no-daemon
+          fi
+
+      # ---------- Static web app (Capacitor wrapper) ----------
+      - uses: actions/setup-node@v4
+        if: env.KIND == 'web'
+        with:
+          node-version: "20"
+
+      - name: Wrap web app and build APK
+        if: env.KIND == 'web'
+        run: |
+          set -e
+          mkdir -p wrap/www
+          cp -r "$ROOT"/. wrap/www/
+          cd wrap
+          npm init -y > /dev/null
+          npm i @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+          npx cap init ZenApp com.zenai.webapp --web-dir=www
+          npx cap add android
+          npx cap sync android
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      # ---------- Collect ----------
+      - name: Collect APK
+        run: |
+          set -e
+          mkdir -p dist
+          APK=$(find work wrap -name '*.apk' -path '*outputs*' 2>/dev/null | grep -i release | head -1 || true)
+          if [ -z "$APK" ]; then
+            APK=$(find work wrap -name '*.apk' -path '*outputs*' 2>/dev/null | head -1 || true)
+          fi
+          if [ -z "$APK" ]; then
+            echo "No APK was produced."
+            exit 1
+          fi
+          cp "$APK" dist/App.apk
+          ls -la dist
+
+      # Zen_AI only: prove the finished APK has what background mode needs.
+      - name: Check the APK
+        if: env.KIND == 'flutter'
+        run: |
+          set -e
+          if [ ! -f "$ROOT/ci/android_setup.sh" ]; then exit 0; fi
+          AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)
+          "$AAPT" dump xmltree dist/App.apk --file AndroidManifest.xml > manifest.txt
+          for NEED in flutter_foreground_task.service.ForegroundService flutter_overlay_window.OverlayService REQUEST_IGNORE_BATTERY_OPTIMIZATIONS REQUEST_INSTALL_PACKAGES; do
+            if grep -q "$NEED" manifest.txt; then
+              echo "OK: $NEED"
+            else
+              echo "MISSING from APK: $NEED"
+              exit 1
+            fi
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: dist/App.apk
